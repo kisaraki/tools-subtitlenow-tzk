@@ -315,7 +315,7 @@ fn build_body(
             TranscriptKind::Partial => json!("partial"),
             TranscriptKind::Final => json!("final"),
         };
-        instructions.push_str(" source_status 為 partial 時，只翻已辨識的片段，語意未明可保留未完句，不推測句尾。final 時依完整原文判讀否定、數量、單位及專有名詞。前文僅供釐清指涉，勿併入本句。");
+        instructions.push_str(" source_status 為 partial 時，只翻已辨識的片段，語意未明可保留未完句，不推測句尾。依本次 source_language 判讀同形異義詞；final 時依完整原文核對否定、數量、單位及專有名詞。前文僅供釐清指涉，勿併入本句。");
     }
     let data = serde_json::to_string(&data).map_err(|_| TranslationError::InvalidData)?;
     Ok(match provider {
@@ -685,15 +685,9 @@ async fn consume(
             changed |= wire.event(payload)?;
             Ok(())
         })?;
-        if changed {
-            let text = localize(&wire.text)?;
-            // Coalesce a transport chunk into one revision, preventing bursts of
-            // SSE tokens from saturating the bounded queue before its consumer polls.
-            if text.starts_with(request.committed_prefix.as_ref()) {
-                output.emit(&text)?;
-                // Allow the timeline/capture owner to poll between immediately-ready chunks.
-                tokio::task::yield_now().await;
-            }
+        if changed && output.emit_if_compatible(&wire.text)? {
+            // The emitter normalizes and checks the complete snapshot once.
+            tokio::task::yield_now().await;
         }
         if wire.completed {
             break;

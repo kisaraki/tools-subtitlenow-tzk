@@ -316,12 +316,27 @@ impl TranslationEmitter {
     pub fn emit(&mut self, text: &str) -> Result<(), TranslationError> {
         self.send(text, Stability::Tentative, false)
     }
+    /// A transport can stream the start of a committed prefix across several
+    /// chunks. Wait for a compatible normalized snapshot before publishing it.
+    pub(super) fn emit_if_compatible(&mut self, text: &str) -> Result<bool, TranslationError> {
+        self.send_if_compatible(text, Stability::Tentative, false)
+    }
     fn send(
         &mut self,
         text: &str,
         stability: Stability,
         complete: bool,
     ) -> Result<(), TranslationError> {
+        self.send_if_compatible(text, stability, complete)?
+            .then_some(())
+            .ok_or(TranslationError::InvalidData)
+    }
+    fn send_if_compatible(
+        &mut self,
+        text: &str,
+        stability: Stability,
+        complete: bool,
+    ) -> Result<bool, TranslationError> {
         if let Some(reason) = self.session.reason().or(self.cancel.reason()) {
             return Err(reason);
         }
@@ -330,7 +345,7 @@ impl TranslationEmitter {
         // length (e.g. 内存 -> 記憶體). This runs on the translation owner, not UI/capture.
         let text = crate::subtitle::localization::taiwan_phrase_conversion(text)?;
         if !text.starts_with(self.committed_prefix.as_ref()) {
-            return Err(TranslationError::InvalidData);
+            return Ok(false);
         }
         let prefix = if stability == Stability::Final {
             text.len()
@@ -342,7 +357,7 @@ impl TranslationEmitter {
             .checked_add(1)
             .ok_or(TranslationError::InvalidData)?;
         let Some(sender) = &self.sender else {
-            return Ok(());
+            return Ok(true);
         };
         let update = TranslationUpdate {
             identity: self.source.identity,
@@ -389,7 +404,7 @@ impl TranslationEmitter {
                 (TRANSLATION_QUEUE_ITEMS - sender.capacity()).max(1),
             );
         }
-        Ok(())
+        Ok(true)
     }
 }
 pub struct TranslationJob {
@@ -505,12 +520,27 @@ struct Work {
     pass: TranslationPass,
     draft: Option<Box<str>>,
     due: Instant,
-    rollback: bool,
+    source_corrected: bool,
     active: Option<TranslationCancellation>,
     pending: bool,
     expires: Instant,
     suspended: bool,
     job_id: Option<u64>,
+}
+impl Work {
+    fn completed_partial_matches(&self, event: &TranscriptEvent, now: Instant) -> bool {
+        self.source.kind == TranscriptKind::Partial
+            && self.source.text == event.text
+            && self.source.language == event.language
+            && self.source.sequence == event.sequence
+            && self.source.start_us == event.start_us
+            && self.source.duration_us == event.duration_us
+            && self.expires > now
+            && !self.suspended
+            && !self.pending
+            && self.job_id.is_some()
+            && self.active.is_none()
+    }
 }
 pub struct TranslationCoordinator {
     diagnostics: Option<Arc<LiveDiagnostics>>,
@@ -862,9 +892,31 @@ impl TranslationCoordinator {
         // A continuous stream must not postpone the first pending translation
         // forever; coalesce its latest text while preserving the initial due time.
         let pending_due = old.filter(|work| work.pending).map(|work| work.due);
-        let rollback = old.is_some_and(|work| !event.text.starts_with(work.source.text.as_ref()));
-        let previous_rollback = old.is_some_and(|work| work.rollback);
+        let corrected = old.is_some_and(|work| {
+            event.language != work.source.language
+                || !event.text.starts_with(work.source.text.as_ref())
+        });
+        // A dispatched revision may already be visible. Correct it on the next
+        // scheduling turn; bursts that have never been dispatched still coalesce.
+        let correct_dispatched = corrected && old.is_some_and(|work| work.job_id.is_some());
+        let source_corrected = corrected || old.is_some_and(|work| work.source_corrected);
         let superseded = old.is_some_and(|work| work.pending || work.active.is_some());
+        // Only a fully applied, current High draft can serve as input to a
+        // fresh Final review. Never promote a Partial itself to Final.
+        let review_draft = if self.policy.review_final
+            && event.kind == TranscriptKind::Final
+            && old.is_some_and(|work| work.completed_partial_matches(&event, Instant::now()))
+        {
+            self.timeline
+                .items()
+                .iter()
+                .find(|item| {
+                    item.source.utterance == event.utterance && !item.translated.trim().is_empty()
+                })
+                .map(|item| item.translated.clone())
+        } else {
+            None
+        };
         if !self.timeline.ingest(event.clone())? {
             return Ok(false);
         }
@@ -892,7 +944,7 @@ impl TranslationCoordinator {
         }
         let source = Arc::new(event);
         let due = debounce_from
-            + if source.kind == TranscriptKind::Final {
+            + if source.kind == TranscriptKind::Final || correct_dispatched {
                 Duration::ZERO
             } else {
                 self.policy.debounce
@@ -909,10 +961,14 @@ impl TranslationCoordinator {
             *work = Work {
                 source,
                 rejected_through_revision: 0,
-                pass: TranslationPass::Draft,
-                draft: None,
+                pass: if review_draft.is_some() {
+                    TranslationPass::Review
+                } else {
+                    TranslationPass::Draft
+                },
+                draft: review_draft,
                 due,
-                rollback: rollback || previous_rollback,
+                source_corrected,
                 active: None,
                 pending: true,
                 expires,
@@ -929,7 +985,7 @@ impl TranslationCoordinator {
                 pass: TranslationPass::Draft,
                 draft: None,
                 due,
-                rollback: false,
+                source_corrected: false,
                 active: None,
                 pending: true,
                 expires,
@@ -1039,7 +1095,7 @@ impl TranslationCoordinator {
         let needs_review = self.policy.review_final
             && work.source.kind == TranscriptKind::Final
             && work.pass == TranslationPass::Draft
-            && (work.rollback
+            && (work.source_corrected
                 || !previous_stable.is_empty()
                 || !self.glossary.entries().is_empty());
         let cancel = TranslationCancellation::new();

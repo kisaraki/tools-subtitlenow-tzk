@@ -199,6 +199,25 @@ async fn taiwan_output_gate_checks_committed_prefix_after_localization_expands_b
 }
 
 #[test]
+fn streaming_prefix_is_checked_after_normalization_before_queueing() {
+    let mut core = coordinator(TranslationQuality::Standard);
+    core.ingest(source(1, 1, TranscriptKind::Final, "memory"))
+        .unwrap();
+    let mut job = core.take_ready(Instant::now()).unwrap();
+    job.output.committed_prefix = "記憶體".into();
+    assert_eq!(job.output.emit_if_compatible("内"), Ok(false));
+    assert_eq!(core.update_queue_depth(), 0);
+    assert_eq!(job.output.emit_if_compatible("内存不足"), Ok(true));
+    core.drain_updates().unwrap();
+    assert_eq!(core.timeline().items()[0].translated.as_ref(), "記憶體不足");
+    assert_eq!(job.output.emit("其他"), Err(TranslationError::InvalidData));
+    core.cancellation().cancel();
+    assert_eq!(
+        job.output.emit_if_compatible("内"),
+        Err(TranslationError::Cancelled)
+    );
+}
+#[test]
 fn taiwan_output_gate_rejects_expanded_over_budget_text_before_queueing() {
     let mut core = coordinator(TranslationQuality::Standard);
     core.ingest(source(1, 1, TranscriptKind::Final, "Memory"))
@@ -240,6 +259,84 @@ impl Translator for MockTranslator {
             output.emit(text)?;
             Ok(text.into())
         })
+    }
+}
+#[tokio::test]
+async fn dispatched_corrections_are_ready_immediately_and_high_reviews_a_language_change() {
+    let provider = MockTranslator::new();
+    for language_change in [false, true] {
+        let mut core = coordinator(TranslationQuality::High);
+        core.ingest(source(1, 1, TranscriptKind::Partial, "Gift"))
+            .unwrap();
+        let first = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        let mut corrected = source(1, 2, TranscriptKind::Partial, "Do not send the gift");
+        if language_change {
+            corrected.text = "Gift".into();
+            corrected.language = Some(SpeechLanguage::German);
+        }
+        core.ingest(corrected.clone()).unwrap();
+        assert_eq!(first.run(&provider).await, Err(TranslationError::Cancelled));
+        let replacement = core
+            .take_ready(Instant::now())
+            .expect("dispatch the correction on the same tick");
+        assert_eq!(replacement.request().source.language, corrected.language);
+        replacement.run(&provider).await.unwrap();
+        core.drain_updates().unwrap();
+        corrected.kind = TranscriptKind::Final;
+        corrected.revision += 1;
+        core.ingest(corrected).unwrap();
+        let final_job = core.take_ready(Instant::now()).unwrap();
+        assert_eq!(final_job.request().pass, TranslationPass::Review);
+        assert_eq!(final_job.request().draft.as_deref(), Some("測試翻譯文字"));
+        final_job.run(&provider).await.unwrap();
+        core.drain_updates().unwrap();
+        assert_eq!(core.timeline().items()[0].stability, Stability::Final);
+        assert!(core.take_ready(Instant::now()).is_none());
+    }
+}
+#[tokio::test]
+async fn high_final_requires_a_fresh_completed_draft_with_identical_source_and_timing() {
+    for case in [
+        "unfinished",
+        "expired",
+        "different text",
+        "different language",
+        "different duration",
+    ] {
+        let mut core = coordinator(TranslationQuality::High);
+        let provider = MockTranslator::new();
+        let mut event = source(1, 1, TranscriptKind::Partial, "Gift");
+        core.ingest(event.clone()).unwrap();
+        let job = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        job.run(&provider).await.unwrap();
+        if case != "unfinished" {
+            core.drain_updates().unwrap();
+        }
+        event.kind = TranscriptKind::Final;
+        event.revision += 1;
+        match case {
+            "expired" => core.work[0].expires = Instant::now(),
+            "different text" => event.text = "Gift!".into(),
+            "different language" => event.language = Some(SpeechLanguage::German),
+            "different duration" => event.duration_us = None,
+            _ => {}
+        }
+        core.ingest(event).unwrap();
+        let final_job = core.take_ready(Instant::now()).unwrap();
+        assert_eq!(final_job.request().pass, TranslationPass::Draft, "{case}");
+        assert!(final_job.request().draft.is_none());
+        final_job.run(&provider).await.unwrap();
+        core.drain_updates().unwrap();
+        if case == "different language" {
+            assert_eq!(
+                core.take_ready(Instant::now()).unwrap().request().pass,
+                TranslationPass::Review
+            );
+        }
     }
 }
 #[tokio::test]

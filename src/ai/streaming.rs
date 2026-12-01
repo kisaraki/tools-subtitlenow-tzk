@@ -1109,7 +1109,7 @@ async fn run_socket_model<S: AsyncRead + AsyncWrite + Unpin + Send>(
             super::input_level::InputLevelPolicy::Original
         },
         match model {
-            LiveSpeechModel::GptLiveTranscribe => EndpointPolicy::PreferPauseNearLimit,
+            LiveSpeechModel::GptLiveTranscribe => EndpointPolicy::OpenAiLive(quality),
             _ => EndpointPolicy::FixedLimit,
         },
     )?;

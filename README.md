@@ -1,8 +1,10 @@
 # Universal AI Subtitle for Windows
 
-**SubtitleNow 0.1.5 · 作者 kisaraki**
+**SubtitleNow 0.1.6 · 作者 kisaraki**
 
 [官方網站](https://kisaraki.github.io/tools-subtitlenow-tzk/) · [下載 setup.exe](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest/download/setup.exe) · [版本說明](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest)
+
+0.1.6 調整 OpenAI 即時辨識的語句收尾。已有至少 800 毫秒明顯聲音時，Fast 與 Standard 會在連續全靜音 160 與 240 毫秒後送出該段。較輕的尾音仍會送進辨識，短句保留原有的停頓時間。
 
 0.1.5 改善辨識修正後的字幕更新。已送譯的原文若改字或更換來源語言，下一次排程即可開始重譯。High 品質收到與暫定原文完全相符的定稿時，可用已完成且仍有效的譯文直接進入校訂，省去一次雲端草稿要求。串流暫定字幕每次更新只做一次臺灣用語轉換。
 

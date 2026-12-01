@@ -9,6 +9,7 @@ use crate::audio::{
     preprocess::NormalizedAudio,
     resample::{ResampledAudio, StreamingResampler},
 };
+use crate::domain::TranslationQuality;
 use std::{
     sync::{
         Arc,
@@ -31,12 +32,19 @@ pub const MIN_TURN_FRAMES: u64 = SAMPLE_RATE as u64 / 10;
 // does not claim the gap is a semantic word/sentence boundary.
 const PREFERRED_PAUSE_START_FRAMES: u64 = MAX_TURN_FRAMES - END_SILENCE_FRAMES;
 const PREFERRED_PAUSE_FRAMES: u64 = MIN_TURN_FRAMES;
+// Once speech has started, hold on to endings up to 6 dB softer than onset.
+const OPENAI_HOLD_RMS: f64 = QUIET_RMS / 2.0;
+// Short responses keep the full pause window. Only an established turn may
+// finish early on consecutive all-zero input; low-level ambience doesn't qualify.
+const ESTABLISHED_SPEECH_FRAMES: u64 = SAMPLE_RATE as u64 * 800 / 1000;
+const FAST_DIGITAL_PAUSE_FRAMES: u64 = SAMPLE_RATE as u64 * 160 / 1000;
+const STANDARD_DIGITAL_PAUSE_FRAMES: u64 = SAMPLE_RATE as u64 * 240 / 1000;
 const WORKER_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndpointPolicy {
     FixedLimit,
-    PreferPauseNearLimit,
+    OpenAiLive(TranslationQuality),
 }
 
 pub struct PreparedBlock {
@@ -51,6 +59,8 @@ struct Endpointing {
     active: bool,
     total: u64,
     quiet: u64,
+    voiced: u64,
+    digital_silence: u64,
 }
 impl Endpointing {
     fn new(policy: EndpointPolicy) -> Self {
@@ -59,6 +69,8 @@ impl Endpointing {
             active: false,
             total: 0,
             quiet: 0,
+            voiced: 0,
+            digital_silence: 0,
         }
     }
     fn process(&mut self, input: &NormalizedAudio) -> (bool, bool, bool) {
@@ -71,26 +83,47 @@ impl Endpointing {
         let begin = !self.active && rms >= QUIET_RMS;
         self.active |= begin;
         let active = self.active;
+        let frames = input.frames as u64;
+        let hold_rms = match self.policy {
+            EndpointPolicy::OpenAiLive(_) => OPENAI_HOLD_RMS,
+            _ => QUIET_RMS,
+        };
         if active {
-            self.total += input.frames as u64;
-            self.quiet = if rms < QUIET_RMS {
-                self.quiet + input.frames as u64
+            self.total += frames;
+            self.quiet = if rms < hold_rms {
+                self.quiet + frames
+            } else {
+                0
+            };
+            if rms >= QUIET_RMS {
+                self.voiced += frames;
+            }
+            self.digital_silence = if rms == 0.0 {
+                self.digital_silence + frames
             } else {
                 0
             };
         }
-        let preferred_pause = self.policy == EndpointPolicy::PreferPauseNearLimit
+        let digital_pause = match self.policy {
+            EndpointPolicy::OpenAiLive(TranslationQuality::Fast) => FAST_DIGITAL_PAUSE_FRAMES,
+            EndpointPolicy::OpenAiLive(TranslationQuality::Standard) => {
+                STANDARD_DIGITAL_PAUSE_FRAMES
+            }
+            _ => END_SILENCE_FRAMES,
+        };
+        let established_pause =
+            self.voiced >= ESTABLISHED_SPEECH_FRAMES && self.digital_silence >= digital_pause;
+        let preferred_pause = self.policy != EndpointPolicy::FixedLimit
             && self.total >= PREFERRED_PAUSE_START_FRAMES
             && self.quiet >= PREFERRED_PAUSE_FRAMES;
         let end = active
             && self.total >= MIN_TURN_FRAMES
             && (self.quiet >= END_SILENCE_FRAMES
                 || self.total >= MAX_TURN_FRAMES
-                || preferred_pause);
+                || preferred_pause
+                || established_pause);
         if end {
-            self.active = false;
-            self.total = 0;
-            self.quiet = 0;
+            *self = Self::new(self.policy);
         }
         (active, begin, end)
     }
@@ -232,8 +265,50 @@ mod tests {
         }
     }
     #[test]
+    fn established_openai_turns_use_only_contiguous_digital_silence_for_early_commit() {
+        for (quality, pause_blocks) in [
+            (TranslationQuality::Fast, 8),
+            (TranslationQuality::Standard, 12),
+            (TranslationQuality::High, 20),
+        ] {
+            let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(quality));
+            for _ in 0..40 {
+                assert!(!vad.process(&block(0.1)).2);
+            }
+            for _ in 0..5 {
+                assert!(!vad.process(&block(0.0)).2);
+            }
+            // A soft continuation resets both pause counters, including the old
+            // 400 ms energy timer. It must remain in this utterance unmodified.
+            for _ in 0..24 {
+                assert!(!vad.process(&block(0.002)).2);
+            }
+            for i in 1..=pause_blocks {
+                assert_eq!(vad.process(&block(0.0)), (true, false, i == pause_blocks));
+            }
+            assert_eq!(vad.process(&block(0.002)), (false, false, false));
+            assert_eq!(vad.process(&block(0.1)), (true, true, false));
+            for i in 1..=20 {
+                assert_eq!(vad.process(&block(0.0)).2, i == 20);
+            }
+        }
+    }
+
+    #[test]
+    fn faint_nonzero_noise_does_not_count_as_a_digital_pause() {
+        let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(TranslationQuality::Fast));
+        for _ in 0..40 {
+            assert!(!vad.process(&block(0.1)).2);
+        }
+        for i in 1..=20 {
+            let level = if i % 4 == 0 { 0.0001 } else { 0.0 };
+            assert_eq!(vad.process(&block(level)).2, i == 20);
+        }
+    }
+
+    #[test]
     fn phase11_pause_boundary_uses_existing_quiet_gap_before_cap() {
-        let mut vad = Endpointing::new(EndpointPolicy::PreferPauseNearLimit);
+        let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(TranslationQuality::High));
         for index in 0..180 {
             assert_eq!(vad.process(&block(0.1)), (true, index == 0, false));
         }
@@ -264,7 +339,7 @@ mod tests {
     fn phase11_pause_boundary_keeps_quiet_threshold_and_hard_cap_without_waiting() {
         for policy in [
             EndpointPolicy::FixedLimit,
-            EndpointPolicy::PreferPauseNearLimit,
+            EndpointPolicy::OpenAiLive(TranslationQuality::High),
         ] {
             let mut vad = Endpointing::new(policy);
             for _ in 0..250 {
@@ -300,7 +375,7 @@ mod tests {
         };
         for policy in [
             EndpointPolicy::FixedLimit,
-            EndpointPolicy::PreferPauseNearLimit,
+            EndpointPolicy::OpenAiLive(TranslationQuality::High),
         ] {
             let (session, _task) = super::super::speech::SpeechSession::new(
                 identity,
@@ -359,7 +434,7 @@ mod tests {
             }
             assert_eq!(
                 endpoints,
-                if policy == EndpointPolicy::PreferPauseNearLimit {
+                if policy == EndpointPolicy::OpenAiLive(TranslationQuality::High) {
                     vec![184, 219]
                 } else {
                     vec![199]

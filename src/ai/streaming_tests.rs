@@ -51,8 +51,8 @@ async fn phase11_pause_boundary_socket_commits_at_observed_gap_and_keeps_followi
                 send_json(&mut socket, json!({"type":"conversation.item.input_audio_transcription.completed","item_id":key,"content_index":0,"transcript":"synthetic final"})).await.unwrap();
             }
         }
-        assert_eq!(blocks, 220);
-        assert_eq!(commits, vec![185, 220]);
+        assert_eq!(blocks, 297);
+        assert_eq!(commits, vec![185, 220, 297]);
     };
     let client = async {
         let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
@@ -70,9 +70,15 @@ async fn phase11_pause_boundary_socket_commits_at_observed_gap_and_keeps_followi
             cancel.clone(),
         );
         let driver = async {
-            for sequence in 0..220 {
-                let level = if (180..185).contains(&sequence) || sequence >= 200 {
+            for sequence in 0..297 {
+                let level = if (180..185).contains(&sequence)
+                    || (200..220).contains(&sequence)
+                    || sequence >= 285
+                {
                     0.0
+                } else if (260..285).contains(&sequence) {
+                    // A 500 ms soft ending must reach the same provider turn.
+                    0.002
                 } else {
                     0.1
                 };
@@ -91,7 +97,7 @@ async fn phase11_pause_boundary_socket_commits_at_observed_gap_and_keeps_followi
                         samples: [level; BLOCK_FRAMES],
                     })
                     .unwrap();
-                if sequence < 219 {
+                if sequence < 296 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
@@ -106,6 +112,16 @@ async fn phase11_pause_boundary_socket_commits_at_observed_gap_and_keeps_followi
                             / 48000,
                     ),
                     700_000,
+                ),
+                (
+                    220,
+                    Some(
+                        (220 * BLOCK_FRAMES as u64
+                            - crate::audio::resample::FILTER_DELAY_FRAMES as u64)
+                            * 1_000_000
+                            / 48000,
+                    ),
+                    1_540_000,
                 ),
             ] {
                 let final_event = session.next().await.unwrap();
@@ -126,14 +142,14 @@ async fn phase11_pause_boundary_socket_commits_at_observed_gap_and_keeps_followi
                     progress.audio_sent,
                     progress.prefix_blocks
                 ),
-                (220, 220, 0)
+                (297, 297, 0)
             );
             cancel.cancel();
         };
         let (result, ()) = tokio::join!(runner, driver);
         assert_eq!(result, Err(SpeechError::Cancelled));
     };
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(server, client);
     })
     .await

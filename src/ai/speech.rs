@@ -415,11 +415,19 @@ pub struct TranscriptEvent {
 impl TranscriptEvent {
     /// Compare revisions of the same utterance after checking its identity.
     pub(crate) fn revises_meaning_of(&self, previous: &Self) -> bool {
-        if self.language != previous.language || !self.text.starts_with(previous.text.as_ref()) {
+        if self.language != previous.language {
             return true;
         }
-        if self.language != Some(SpeechLanguage::English) || self.text.len() == previous.text.len()
-        {
+        let Some(appended) = self.text.strip_prefix(previous.text.as_ref()) else {
+            return true;
+        };
+        if appended.is_empty() {
+            return false;
+        }
+        if extends_number(&previous.text, appended) {
+            return true;
+        }
+        if self.language != Some(SpeechLanguage::English) {
             return false;
         }
         // Only the old trailing word and the appended characters can introduce
@@ -431,6 +439,22 @@ impl TranscriptEvent {
         english_negation(tail) != english_negation(words.next().unwrap_or_default())
             || words.any(english_negation)
     }
+}
+/// A digit joined to the old trailing number changes what has already been
+/// translated. Inspect only the join, without guessing a locale or numeric value.
+fn extends_number(previous: &str, appended: &str) -> bool {
+    const SEPARATORS: [char; 6] = ['.', ',', '．', '，', '\u{00a0}', '\u{202f}'];
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    if previous.ends_with(digit) {
+        return appended
+            .strip_prefix(SEPARATORS)
+            .unwrap_or(appended)
+            .starts_with(digit);
+    }
+    appended.starts_with(digit)
+        && previous
+            .strip_suffix(SEPARATORS)
+            .is_some_and(|before| before.ends_with(digit))
 }
 fn english_negation(word: &str) -> bool {
     let word = word.trim_matches(['\'', '’']);

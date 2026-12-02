@@ -36,6 +36,7 @@ OutputBaseFilename=setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile={#SourceDir}\assets\subtitlenow.ico
 UninstallDisplayIcon={app}\subtitlenow-desktop.exe
 VersionInfoVersion={#AppVersion}
 CloseApplications=yes
@@ -69,6 +70,7 @@ const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#ProductId}_is1';
 var
   RemovedPrevious: Boolean;
+  ApprovedVersion: String;
 
 function Part(var Version: String): Integer;
 var P: Integer; S: String;
@@ -89,6 +91,19 @@ begin
   end;
 end;
 
+function InitializeSetup(): Boolean;
+var OldVersion: String;
+begin
+  Result := True;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', OldVersion) then Exit;
+  if (OldVersion = '') or IsNewer(OldVersion, '{#AppVersion}') then Exit;
+  Result := SuppressibleMsgBox(
+    '偵測到已安裝的 {#ProductName} ' + OldVersion + '。' + #13#10#13#10 +
+    '是否移除目前版本，再安裝 {#AppVersion}？設定與已儲存的金鑰會保留。',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  if Result then ApprovedVersion := OldVersion;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Command, InstallDir, OldVersion: String; Code: Integer;
 begin
@@ -106,6 +121,9 @@ begin
   end;
   if IsNewer(OldVersion, '{#AppVersion}') then begin
     Result := '已安裝較新版本，不能使用此安裝程式降級。'; Exit;
+  end;
+  if (ApprovedVersion = '') or (OldVersion <> ApprovedVersion) then begin
+    Result := '安裝狀態已變更，請重新開啟安裝程式以確認移除目前版本。'; Exit;
   end;
   if not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Command) or
      not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', InstallDir) then begin

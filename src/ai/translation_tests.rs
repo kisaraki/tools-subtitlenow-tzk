@@ -302,6 +302,87 @@ fn live_negation_revises_an_active_partial_without_waiting_for_its_completion() 
     assert!(!after.revises_meaning_of(&before));
 }
 #[test]
+fn live_numeric_extension_replaces_the_active_request_and_keeps_the_committed_prefix() {
+    let mut core = coordinator(TranslationQuality::Standard);
+    core.ingest(source(1, 1, TranscriptKind::Partial, "Restart in"))
+        .unwrap();
+    let mut initial = core
+        .take_ready(Instant::now() + core.policy.debounce)
+        .unwrap();
+    initial
+        .output
+        .send("等待 ", Stability::Tentative, true)
+        .unwrap();
+    drop(initial);
+    core.drain_updates().unwrap();
+    core.commit_prefix(1, "等待 ".len()).unwrap();
+    let before = source(1, 2, TranscriptKind::Partial, "Restart in 12");
+    core.ingest(before.clone()).unwrap();
+    let mut old = core
+        .take_ready(Instant::now() + core.policy.debounce)
+        .unwrap();
+    old.output.emit("等待 12 秒再重新啟動").unwrap();
+    core.drain_updates().unwrap();
+    assert_eq!(
+        core.timeline().items()[0].translated.as_ref(),
+        "等待 12 秒再重新啟動"
+    );
+    let mut after = before;
+    after.text = "Restart in 120 seconds".into();
+    after.revision += 1;
+    assert!(!core.can_coalesce_partial(&after));
+    core.ingest(after).unwrap();
+    assert_eq!(core.timeline().items()[0].translated.as_ref(), "等待 ");
+    assert_eq!(
+        old.output.emit("等待 12 秒"),
+        Err(TranslationError::Cancelled)
+    );
+    let mut corrected = core
+        .take_ready(Instant::now())
+        .expect("number correction is due immediately");
+    corrected.output.emit("等待 120 秒再重新啟動").unwrap();
+    core.drain_updates().unwrap();
+    assert_eq!(
+        core.timeline().items()[0].translated.as_ref(),
+        "等待 120 秒再重新啟動"
+    );
+}
+
+#[test]
+fn live_numeric_revision_checks_only_digits_at_the_append_boundary() {
+    for (before, appended, changed) in [
+        ("Twelve: 12", "0", true),
+        ("12", ".50", true),
+        ("12.", "50", true),
+        ("12", ",5", true),
+        ("12,", "500", true),
+        ("約１２", "．５秒", true),
+        ("計１２，", "３４５個", true),
+        ("12\u{202f}", "345", true),
+        ("12", ".", false),
+        ("12", ", next: 20", false),
+        ("12", " to 20", false),
+        ("12.", " Next", false),
+        ("12", "..5", false),
+        ("Qty. ", "20", false),
+        ("12 個", "で十分", false),
+        ("12", "", false),
+    ] {
+        for language in SpeechLanguage::ALL.into_iter().map(Some).chain([None]) {
+            let mut previous = source(1, 1, TranscriptKind::Partial, before);
+            previous.language = language;
+            let mut next = previous.clone();
+            next.text = format!("{before}{appended}").into();
+            assert_eq!(
+                next.revises_meaning_of(&previous),
+                changed,
+                "{before:?} + {appended:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn live_sentence_punctuation_dispatches_on_receipt_and_keeps_source_tentative() {
     for quality in [
         TranslationQuality::Fast,

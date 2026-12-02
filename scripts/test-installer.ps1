@@ -28,16 +28,67 @@ foreach ($item in @(@('old',$OldVersion,$oldScript,$OldBinaryDir), @('new',$newV
     & $Compiler "/DAppVersion=$($item[1])" "/DProductId=$testId" '/DProductName=SubtitleNow Installer Validation' "/DSourceDir=$projectRoot" "/DBinaryDir=$($item[3])" "/DOutputDir=$testRoot\$($item[0])" $item[2] *> "$testRoot\compile-$($item[0]).log"
     if ($LASTEXITCODE -ne 0) { throw "Compiler failed: $testRoot\compile-$($item[0]).log" }
 }
-function Invoke-TestSetup([string]$Name) {
+function Invoke-TestSetup([string]$Name, [ValidateSet('Yes','No')][string]$Answer) {
     $setupPath = Join-Path $testRoot "$Name\setup.exe"
-    $process = Start-Process -FilePath $setupPath -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"", "/LOG=`"$testRoot\$Name-install.log`"") -WindowStyle Hidden -PassThru -Wait
+    $arguments = @('/VERYSILENT','/NORESTART',"/DIR=`"$installDir`"", "/LOG=`"$testRoot\$Name-install.log`"")
+    if (!$Answer) { $arguments += '/SUPPRESSMSGBOXES' }
+    $process = Start-Process -FilePath $setupPath -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    if ($Answer) {
+        # Only operate the removal question from the isolated test installer.
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        if (-not ('InstallerTestDialog' -as [type])) {
+            Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class InstallerTestDialog {
+    [DllImport("user32.dll")]
+    public static extern bool PostMessageW(IntPtr window, uint message, IntPtr command, IntPtr control);
+}
+'@
+        }
+        $until = (Get-Date).AddSeconds(30)
+        $clicked = $false
+        do {
+            $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id)"
+            $ids = @($process.Id) + @($children | Select-Object -ExpandProperty ProcessId)
+            $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll(
+                [Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)
+            foreach ($window in $windows) {
+                if ($window.Current.ProcessId -notin $ids -or $window.Current.ClassName -ne '#32770') { continue }
+                $controls = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+                $question = $controls | Where-Object { $_.Current.Name -like "*SubtitleNow Installer Validation $OldVersion*是否移除*" }
+                if (!$question) { continue }
+                $buttonId = if ($Answer -eq 'Yes') { '6' } else { '7' }
+                $button = $controls | Where-Object { $_.Current.AutomationId -eq $buttonId } | Select-Object -First 1
+                if (!$button -or !$button.Current.IsEnabled -or !$button.Current.NativeWindowHandle) { continue }
+                # WM_COMMAND / BN_CLICKED: enqueue the verified native button's
+                # notification. The prompt can close before a synchronous UIA Invoke returns.
+                $clicked = [InstallerTestDialog]::PostMessageW([IntPtr]$window.Current.NativeWindowHandle,
+                    0x0111, [IntPtr][int]$buttonId, [IntPtr]$button.Current.NativeWindowHandle)
+                break
+            }
+            if (!$clicked) { Start-Sleep -Milliseconds 150 }
+        } until ($clicked -or $process.HasExited -or (Get-Date) -ge $until)
+        if (!$clicked) { throw "Expected the isolated previous-version removal prompt ($Answer)." }
+    }
+    if (!$process.WaitForExit(120000)) { throw 'Validation installer timed out.' }
     return $process.ExitCode
 }
 try {
     if ((Invoke-TestSetup 'old') -ne 0) { throw 'Old fixture install failed.' }
     if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $OldVersion) { throw 'Old version registration mismatch.' }
     if (-not (Test-Path -LiteralPath "$installDir\obsolete.txt")) { throw 'Old fixture not installed.' }
-    if ((Invoke-TestSetup 'new') -ne 0) { throw 'Upgrade failed.' }
+    foreach ($answer in @('suppressed', 'No')) {
+        if ($answer -eq 'No') { $null = Invoke-TestSetup 'new' 'No' }
+        else { $null = Invoke-TestSetup 'new' }
+        if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $OldVersion -or
+            !(Test-Path -LiteralPath "$installDir\obsolete.txt") -or
+            (Get-FileHash "$installDir\subtitlenow-desktop.exe").Hash -ne (Get-FileHash "$OldBinaryDir\subtitlenow-desktop.exe").Hash) {
+            throw "Existing installation changed without consent ($answer)."
+        }
+    }
+    if ((Invoke-TestSetup 'new' 'Yes') -ne 0) { throw 'Consented upgrade failed.' }
     if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $newVersion) { throw 'New version registration mismatch.' }
     if (Test-Path -LiteralPath "$installDir\obsolete.txt") { throw 'Old-only file survived; uninstall did not run.' }
     if (-not (Select-String -LiteralPath "$testRoot\new-install.log" -SimpleMatch 'Previous version removed successfully')) { throw 'Missing uninstall completion evidence.' }
@@ -49,7 +100,7 @@ try {
     if ($smoke.ExitCode -ne 0 -or (Get-Item -LiteralPath "$testRoot\help.txt").Length -eq 0) { throw 'Installed executable failed to start.' }
     if ((Invoke-TestSetup 'old') -eq 0) { throw 'Downgrade was incorrectly accepted.' }
     if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne $newVersion) { throw 'Downgrade changed registration.' }
-    Write-Output 'PASS: fresh install, previous uninstall, obsolete-file removal, binary hash, executable startup, downgrade rejection.'
+    Write-Output 'PASS: fresh install, suppressed/No keep old installation, Yes removes then upgrades, binary hash, executable startup, downgrade rejection.'
 } finally {
     if (Test-Path -LiteralPath $key) {
         $registered = (Get-ItemProperty -LiteralPath $key).InstallLocation.TrimEnd('\')

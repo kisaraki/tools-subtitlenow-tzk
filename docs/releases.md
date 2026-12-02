@@ -6,7 +6,7 @@
 
 從 [GitHub Releases](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest) 下載 `setup.exe`。Windows 10／11 x64，擷取支援依 Windows 實際能力偵測。執行安裝精靈，預設放在目前使用者的 `%LOCALAPPDATA%\Programs\SubtitleNow`，不需系統管理員權限。開始功能表啟動 `subtitlenow-desktop.exe`，不會自動開始擷取。`subtitlenow.exe` 保留命令列使用方式。
 
-同一產品先前透過此安裝程式安裝的版本會被辨識，先解除安裝才安裝新版；解除安裝失敗停止，較新版本不能降級。執行中的程式必須先關閉。既有無登錄的 portable 版本保留原位置，不擅自刪除。設定位於 `%LOCALAPPDATA%\SubtitleNow\config.json`，金鑰在 Windows 認證管理員；解除安裝或升級均不刪除。
+安裝程式會顯示目前已安裝的版本並詢問是否移除。選「是」後，才會在安裝新版前執行舊版解除安裝程式。選「否」則結束安裝並保留舊版。使用 /SUPPRESSMSGBOXES 抑制詢問時，預設選「否」。解除安裝失敗停止，較新版本不能降級。執行中的程式必須先關閉。既有無登錄的 portable 版本保留原位置，不擅自刪除。設定位於 `%LOCALAPPDATA%\SubtitleNow\config.json`，金鑰在 Windows 認證管理員；解除安裝或升級均不刪除。
 
 目前沒有 Authenticode 簽章，Windows 可能提示未識別發行者。可使用 `Get-FileHash .\setup.exe -Algorithm SHA256`，與同個 Release 的 `SHA256SUMS.txt` 核對。
 

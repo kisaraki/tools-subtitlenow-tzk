@@ -300,6 +300,9 @@ impl SubtitleShell {
                 let class = WNDCLASSW {
                     lpfnWndProc: procedure,
                     hInstance: instance,
+                    // Shared icon resource 1 is embedded in the owning executable.
+                    hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))
+                        .unwrap_or_default(),
                     lpszClassName: name,
                     hCursor: LoadCursorW(None, IDC_ARROW).map_err(|_| AppError::SubtitleWindow)?,
                     hbrBackground: background,
@@ -4048,6 +4051,7 @@ mod tests {
             assert!(rect.left >= work.left && rect.right <= work.right);
             assert!(rect.top >= work.top && rect.bottom <= work.bottom);
             assert_eq!(GetMenuItemCount(Some(GetMenu(shell.main.get()))), 2);
+            assert_ne!(GetClassLongPtrW(shell.main.get(), GCLP_HICON), 0);
             assert_eq!(GetMenuItemID(GetMenu(shell.main.get()), 1), ABOUT as u32);
             for control in shell.panel.borrow().as_ref().unwrap().handles() {
                 let panel = shell.panel.borrow();

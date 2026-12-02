@@ -261,6 +261,80 @@ impl Translator for MockTranslator {
         })
     }
 }
+#[test]
+fn live_negation_revises_an_active_partial_without_waiting_for_its_completion() {
+    for (first, next, correction) in [
+        ("You can", "You cannot", true),
+        ("Please do", "Please don’t delete", true),
+        ("We didn", "We didn't call", true),
+        ("It is", "It is NOT available", true),
+        ("They have", "They have no files", true),
+        ("I have", "I have never been", true),
+        ("I have not", "I have noticed", true),
+        ("I have not", "I have not finished", false),
+        ("It is", "It is notable", false),
+        ("We can", "We can finish", false),
+    ] {
+        let mut core = coordinator(TranslationQuality::Standard);
+        core.ingest(source(1, 1, TranscriptKind::Partial, first))
+            .unwrap();
+        let mut old = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        old.output.emit("先前譯文").unwrap();
+        core.drain_updates().unwrap();
+        let next = source(1, 2, TranscriptKind::Partial, next);
+        assert_eq!(core.can_coalesce_partial(&next), !correction);
+        if correction {
+            core.ingest(next).unwrap();
+            assert!(core.timeline().items()[0].translated.is_empty());
+            assert_eq!(
+                old.output.emit("過期結果"),
+                Err(TranslationError::Cancelled)
+            );
+            assert!(core.take_ready(Instant::now()).is_some());
+        }
+    }
+    let mut before = source(1, 1, TranscriptKind::Partial, "Il");
+    before.language = Some(SpeechLanguage::French);
+    let mut after = before.clone();
+    after.text = "Il dit « no »".into();
+    assert!(!after.revises_meaning_of(&before));
+}
+#[test]
+fn live_sentence_punctuation_dispatches_on_receipt_and_keeps_source_tentative() {
+    for quality in [
+        TranslationQuality::Fast,
+        TranslationQuality::Standard,
+        TranslationQuality::High,
+    ] {
+        for (text, ready) in [
+            ("Ready?", true),
+            ("Stop!", true),
+            ("行けますか？", true),
+            ("できた。", true),
+            ("좋아요！", true),
+            ("Dr.", false),
+            ("1.5", false),
+            ("?!", false),
+            ("unfinished", false),
+        ] {
+            let mut core = coordinator(quality);
+            let now = Instant::now();
+            core.ingest_timed(
+                source(1, 1, TranscriptKind::Partial, text),
+                now,
+                now + MAX_TRANSLATION_AGE,
+            )
+            .unwrap();
+            assert_eq!(core.take_ready(now).is_some(), ready);
+            assert_eq!(
+                core.timeline().items()[0].source.kind,
+                TranscriptKind::Partial
+            );
+        }
+    }
+}
 #[tokio::test]
 async fn dispatched_corrections_are_ready_immediately_and_high_reviews_a_language_change() {
     let provider = MockTranslator::new();

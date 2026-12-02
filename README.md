@@ -1,8 +1,10 @@
 # Universal AI Subtitle for Windows
 
-**SubtitleNow 0.1.7 · 作者 kisaraki**
+**SubtitleNow 0.1.8 · 作者 kisaraki**
 
 [官方網站](https://kisaraki.github.io/tools-subtitlenow-tzk/) · [下載 setup.exe](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest/download/setup.exe) · [版本說明](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest)
+
+0.1.8 將英文即時辨識追加的否定詞優先重譯，例如 can 改成 cannot。帶問號、驚嘆號或「。」的暫定原文可提早開始翻譯。主面板會在焦點視窗右側啟動，全螢幕或空白桌面時置中。
 
 0.1.7 改善串流字幕更新。辨識改字或更換來源語言時，會撤回舊譯文中尚未確認的部分；新的譯文片段到達即可顯示。若原文繼續追加，且新譯文接得上畫面上的文字，也能直接延伸字幕。
 

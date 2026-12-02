@@ -1,7 +1,7 @@
 [package]
 name = "subtitlenow"
 default-run = "subtitlenow"
-version = "0.1.7"
+version = "0.1.8"
 authors = ["kisaraki"]
 repository = "https://github.com/kisaraki/tools-subtitlenow-tzk"
 edition = "2024"

@@ -415,8 +415,31 @@ pub struct TranscriptEvent {
 impl TranscriptEvent {
     /// Compare revisions of the same utterance after checking its identity.
     pub(crate) fn revises_meaning_of(&self, previous: &Self) -> bool {
-        self.language != previous.language || !self.text.starts_with(previous.text.as_ref())
+        if self.language != previous.language || !self.text.starts_with(previous.text.as_ref()) {
+            return true;
+        }
+        if self.language != Some(SpeechLanguage::English) || self.text.len() == previous.text.len()
+        {
+            return false;
+        }
+        // Only the old trailing word and the appended characters can introduce
+        // or withdraw a negation, e.g. "can" -> "can't", or "not" -> "notice".
+        let separator = |c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’');
+        let tail = previous.text.rsplit(separator).next().unwrap_or_default();
+        let changed = &self.text[previous.text.len() - tail.len()..];
+        let mut words = changed.split(separator);
+        english_negation(tail) != english_negation(words.next().unwrap_or_default())
+            || words.any(english_negation)
     }
+}
+fn english_negation(word: &str) -> bool {
+    let word = word.trim_matches(['\'', '’']);
+    ["not", "never", "cannot", "no"]
+        .iter()
+        .any(|value| word.eq_ignore_ascii_case(value))
+        || word.rsplit_once(['\'', '’']).is_some_and(|(stem, ending)| {
+            stem.ends_with(['n', 'N']) && ending.eq_ignore_ascii_case("t")
+        })
 }
 
 /// One producer is owned by the session. try_push never waits on network or queue space.

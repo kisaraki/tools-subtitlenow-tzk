@@ -940,8 +940,13 @@ impl TranslationCoordinator {
             });
         }
         let source = Arc::new(event);
+        // Explicit sentence punctuation is a useful point to start translating
+        // a partial. A period alone also occurs in abbreviations and decimals.
+        let text = source.text.trim_end();
+        let sentence_pause =
+            text.ends_with(['?', '!', '。', '？', '！']) && text.chars().any(char::is_alphanumeric);
         let due = debounce_from
-            + if source.kind == TranscriptKind::Final || correct_dispatched {
+            + if source.kind == TranscriptKind::Final || correct_dispatched || sentence_pause {
                 Duration::ZERO
             } else {
                 self.policy.debounce
@@ -1024,9 +1029,8 @@ impl TranslationCoordinator {
                     && event.revision > work.rejected_through_revision
                     && work.source.start_us == event.start_us
                     && work.source.duration_us == event.duration_us
-                    && work.source.language == event.language
                     && !work.source.text.is_empty()
-                    && event.text.starts_with(work.source.text.as_ref())
+                    && !event.revises_meaning_of(&work.source)
             })
     }
     /// Scheduling is nonblocking; caller must own/poll/drop every returned job.

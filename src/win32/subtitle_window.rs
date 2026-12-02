@@ -260,6 +260,8 @@ impl SubtitleShell {
     }
     /// Box address stays fixed until both windows have been synchronously destroyed.
     fn create(&self, visible: bool) -> Result<()> {
+        let startup_area = subtitle_monitor::startup_area()?;
+        let initial = subtitle_monitor::initial_side_placement(&startup_area, 1, 1);
         *self.theme.borrow_mut() = Some(subtitle_theme::Theme::new(self.panel_theme.get())?);
         // SAFETY: caller owns this Box on the UI thread. CREATESTRUCT stores a borrowed
         // pointer, never transfers ownership. Drop destroys HWNDs before freeing this Box.
@@ -317,10 +319,10 @@ impl SubtitleShell {
                     CLASS,
                     w!("SubtitleNow — 即時字幕"),
                     WS_OVERLAPPEDWINDOW,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    460,
-                    640,
+                    initial.left,
+                    initial.top,
+                    initial.right - initial.left,
+                    initial.bottom - initial.top,
                     None,
                     None,
                     Some(instance),
@@ -650,7 +652,7 @@ impl SubtitleShell {
                     subtitle_theme::style_button(button);
                 }
             }
-            self.position_initial_side()?;
+            self.position_initial_side(&startup_area)?;
             self.position_overlay()?;
             self.refresh(visible)?;
             if SetTimer(
@@ -1120,11 +1122,15 @@ impl SubtitleShell {
         }
         self.place_overlay(work)
     }
-    fn position_initial_side(&self) -> Result<()> {
-        let (screen, work) = subtitle_monitor::window_geometry(self.main.get())?;
-        let rect = subtitle_monitor::initial_side_placement(screen, work);
+    fn position_initial_side(&self, area: &subtitle_monitor::StartupArea) -> Result<()> {
         // SAFETY: only the owned UI window is moved; no model borrow crosses callbacks.
         unsafe {
+            let dpi = GetDpiForWindow(self.main.get());
+            let rect = subtitle_monitor::initial_side_placement(
+                area,
+                GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+            );
             SetWindowPos(
                 self.main.get(),
                 None,
@@ -4027,21 +4033,20 @@ mod tests {
                 (initial.left, initial.top, initial.right, initial.bottom)
             );
             let (screen, work) = subtitle_monitor::window_geometry(shell.main.get()).unwrap();
-            let expected = subtitle_monitor::initial_side_placement(screen, work);
-            // Windows enforces its minimum tracking size even for hidden windows.
-            // A 768px-high CI desktop requests 128px width, below its 136px minimum.
-            // Keep checking exact geometry, including the preserved left/top; the
-            // pure placement test separately checks the requested right alignment.
             let dpi = GetDpiForWindow(shell.main.get());
-            assert_eq!(
-                rect.right - rect.left,
-                (expected.right - expected.left).max(GetSystemMetricsForDpi(SM_CXMINTRACK, dpi))
+            let expected = subtitle_monitor::initial_side_placement(
+                &subtitle_monitor::StartupArea {
+                    screen,
+                    work,
+                    foreground: None,
+                },
+                GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
             );
-            assert_eq!(
-                rect.bottom - rect.top,
-                (expected.bottom - expected.top).max(GetSystemMetricsForDpi(SM_CYMINTRACK, dpi))
-            );
-            assert_eq!((rect.left, rect.top), (expected.left, expected.top));
+            assert_eq!(rect.right - rect.left, expected.right - expected.left);
+            assert_eq!(rect.bottom - rect.top, expected.bottom - expected.top);
+            assert!(rect.left >= work.left && rect.right <= work.right);
+            assert!(rect.top >= work.top && rect.bottom <= work.bottom);
             assert_eq!(GetMenuItemCount(Some(GetMenu(shell.main.get()))), 2);
             assert_eq!(GetMenuItemID(GetMenu(shell.main.get()), 1), ABOUT as u32);
             for control in shell.panel.borrow().as_ref().unwrap().handles() {

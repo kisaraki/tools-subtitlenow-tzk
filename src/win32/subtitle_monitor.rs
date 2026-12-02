@@ -5,9 +5,15 @@ use crate::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
-        Graphics::Gdi::*,
-        UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
+        Foundation::{HWND, LPARAM, POINT, RECT},
+        Graphics::{
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::*,
+        },
+        UI::WindowsAndMessaging::{
+            GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+            GetWindowRect, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY,
+        },
     },
     core::BOOL,
 };
@@ -106,30 +112,116 @@ pub(super) fn window_work_area(window: HWND) -> Result<RECT> {
     window_geometry(window).map(|(_, work)| work)
 }
 pub(super) fn window_geometry(window: HWND) -> Result<(RECT, RECT)> {
+    // SAFETY: Windows borrows the window handle for this synchronous lookup.
+    monitor_geometry(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
+}
+fn monitor_geometry(monitor: HMONITOR) -> Result<(RECT, RECT)> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: query our own live window, initialized out structure, no borrowed ownership.
-    unsafe {
-        GetMonitorInfoW(
-            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-            &mut info,
-        )
-    }
-    .ok()
-    .map_err(|_| AppError::SubtitleWindow)?;
+    // SAFETY: initialized output with the required size; Windows validates the monitor handle.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .ok()
+        .map_err(|_| AppError::SubtitleWindow)?;
     Ok((info.rcMonitor, info.rcWork))
 }
+pub(super) struct StartupArea {
+    pub screen: RECT,
+    pub work: RECT,
+    pub foreground: Option<RECT>,
+}
+/// Snapshot the foreground before creating the panel. Desktop and taskbar
+/// windows are launch surfaces, not application windows to align against.
+pub(super) fn startup_area() -> Result<StartupArea> {
+    // SAFETY: synchronous queries of borrowed HWNDs and initialized local buffers.
+    // No messages are sent to the foreground process and no handle is retained.
+    unsafe {
+        let window = GetForegroundWindow();
+        if !window.is_invalid()
+            && window != GetDesktopWindow()
+            && window != GetShellWindow()
+            && IsWindowVisible(window).as_bool()
+            && !IsIconic(window).as_bool()
+        {
+            let mut class = [0; 256];
+            let len = GetClassNameW(window, &mut class) as usize;
+            if len > 0
+                && !matches!(
+                    String::from_utf16_lossy(&class[..len]).as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                )
+            {
+                let mut frame = RECT::default();
+                // The DWM frame omits invisible resize borders on ordinary and maximized windows.
+                let visible_frame = DwmGetWindowAttribute(
+                    window,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut frame).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                );
+                if (visible_frame.is_ok() || GetWindowRect(window, &mut frame).is_ok())
+                    && frame.right > frame.left
+                    && frame.bottom > frame.top
+                    && let Ok((screen, work)) =
+                        monitor_geometry(MonitorFromWindow(window, MONITOR_DEFAULTTONULL))
+                {
+                    return Ok(StartupArea {
+                        screen,
+                        work,
+                        foreground: Some(frame),
+                    });
+                }
+            }
+        }
+        let mut point = POINT::default();
+        let monitor = if GetCursorPos(&mut point).is_ok() {
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY)
+        };
+        let (screen, work) = monitor_geometry(monitor)?;
+        Ok(StartupArea {
+            screen,
+            work,
+            foreground: None,
+        })
+    }
+}
 /// Physical screen proportions; do not scale monitor pixels a second time for DPI.
-pub(super) fn initial_side_placement(screen: RECT, work: RECT) -> RECT {
-    let height = ((screen.bottom - screen.top) / 2).clamp(1, (work.bottom - work.top).max(1));
-    let width = (height / 3).clamp(1, (work.right - work.left).max(1));
+pub(super) fn initial_side_placement(area: &StartupArea, min_width: i32, min_height: i32) -> RECT {
+    let StartupArea {
+        screen,
+        work,
+        foreground,
+    } = area;
+    let height = ((screen.bottom - screen.top) / 2)
+        .max(min_height)
+        .clamp(1, (work.bottom - work.top).max(1));
+    let width = (height / 3)
+        .max(min_width)
+        .clamp(1, (work.right - work.left).max(1));
+    let (left, top) = match foreground {
+        Some(frame)
+            if !(frame.left <= screen.left
+                && frame.top <= screen.top
+                && frame.right >= screen.right
+                && frame.bottom >= screen.bottom) =>
+        {
+            (frame.right, frame.top)
+        }
+        _ => (
+            screen.left + (screen.right - screen.left - width) / 2,
+            screen.top + (screen.bottom - screen.top - height) / 2,
+        ),
+    };
+    let left = left.clamp(work.left, work.right - width);
+    let top = top.clamp(work.top, work.bottom - height);
     RECT {
-        left: work.right - width,
-        top: work.top,
-        right: work.right,
-        bottom: work.top + height,
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 pub(super) fn side_placement(work: RECT, dpi: u32, side: SideDock) -> RECT {
@@ -170,11 +262,73 @@ mod tests {
                 bottom: screen.bottom - 48,
                 ..screen
             };
-            let rect = initial_side_placement(screen, work);
-            assert_eq!(rect.bottom - rect.top, height / 2);
-            assert_eq!(rect.right - rect.left, height / 6);
-            assert_eq!(rect.right, work.right);
-            assert_eq!(rect.top, work.top);
+            for foreground in [None, Some(screen)] {
+                let rect = initial_side_placement(
+                    &StartupArea {
+                        screen,
+                        work,
+                        foreground,
+                    },
+                    1,
+                    1,
+                );
+                assert_eq!(rect.bottom - rect.top, height / 2);
+                assert_eq!(rect.right - rect.left, height / 6);
+                assert_eq!(rect.left, left + (width - height / 6) / 2);
+                assert_eq!(rect.top, top + height / 4);
+            }
+        }
+    }
+    #[test]
+    fn startup_panel_aligns_with_focus_and_caps_at_available_edges() {
+        let screen = RECT {
+            left: -1920,
+            top: -100,
+            right: 0,
+            bottom: 980,
+        };
+        let work = RECT {
+            right: -40,
+            ..screen
+        };
+        let ordinary = RECT {
+            left: -1500,
+            top: 100,
+            right: -700,
+            bottom: 600,
+        };
+        for (frame, expected) in [
+            (ordinary, (-700, 100)),
+            (
+                RECT {
+                    right: -50,
+                    top: 620,
+                    bottom: 900,
+                    ..ordinary
+                },
+                (-240, 440),
+            ),
+            (work, (-240, -100)), // Maximized against a visible taskbar.
+            (
+                RECT {
+                    left: -2000,
+                    right: 80,
+                    ..screen
+                },
+                (-1060, 170),
+            ),
+        ] {
+            let rect = initial_side_placement(
+                &StartupArea {
+                    screen,
+                    work,
+                    foreground: Some(frame),
+                },
+                200,
+                1,
+            );
+            assert_eq!((rect.left, rect.top), expected);
+            assert_eq!(rect.right - rect.left, 200);
         }
     }
     #[test]

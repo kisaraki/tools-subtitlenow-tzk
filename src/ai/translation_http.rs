@@ -311,6 +311,20 @@ fn build_body(
         });
     }
     if request.prepared_context.is_none() {
+        if let Some(language) = request.source.language {
+            use super::speech::SpeechLanguage;
+            let name = match language {
+                SpeechLanguage::English => "英文",
+                SpeechLanguage::Japanese => "日文",
+                SpeechLanguage::French => "法文",
+                SpeechLanguage::German => "德文",
+                SpeechLanguage::Korean => "韓文",
+            };
+            instructions.push_str(&format!(" 本段原文語言為{name}。翻譯與校訂時都按此語言解讀單詞，即使單獨成句或拼字和另一種語言相同。"));
+        }
+        if request.pass == TranslationPass::Review {
+            instructions.push_str(" 草稿若已忠實且用語自然，直接沿用；只有發現具體錯誤才修正。");
+        }
         data["source_status"] = match request.source.kind {
             TranscriptKind::Partial => json!("partial"),
             TranscriptKind::Final => json!("final"),

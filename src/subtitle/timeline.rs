@@ -185,9 +185,15 @@ impl TranscriptTimeline {
             if item.source.sequence != event.sequence || item.source.start_us != event.start_us {
                 return Err(TranslationError::InvalidData);
             }
+            // A rewritten source or a new language invalidates the mutable
+            // translation. Late output is still rejected by source revision.
+            if event.revises_meaning_of(&item.source)
+                && item.stable_prefix_bytes < item.translated.len()
+            {
+                item.translated = item.translated[..item.stable_prefix_bytes].into();
+            }
             item.source = event;
             item.existing = None;
-            // Keep the existing display while new translation is pending. Only its tail may change.
             item.stability = Stability::Tentative;
             return Ok(true);
         }
@@ -253,13 +259,15 @@ impl TranscriptTimeline {
             return Err(TranslationError::InvalidData);
         }
         // A new source revision starts its full translation from the beginning.
-        // Keep the previous readable draft until that replacement completes;
-        // first translations still stream immediately. Never mark it as stable.
+        // Show a longer compatible snapshot immediately. Hold shorter or
+        // differently phrased drafts until completion to avoid flicker.
         if !update.complete
             && !item.translated.is_empty()
             && item
                 .translation_order
                 .is_some_and(|previous| previous.0 != update.source_revision)
+            && !(update.text.len() > item.translated.len()
+                && update.text.starts_with(item.translated.as_ref()))
         {
             return Ok(false);
         }
@@ -454,6 +462,51 @@ mod revision_display_tests {
             "新的完整合成譯文。"
         );
         assert!(!timeline.apply(&update(1, 4, "過期內容", true)).unwrap());
+    }
+    #[test]
+    fn appended_source_streams_past_the_readable_draft_before_completion() {
+        let mut timeline = TranscriptTimeline::new(source(1).identity);
+        timeline.ingest(source(1)).unwrap();
+        timeline.apply(&update(1, 1, "印表機", true)).unwrap();
+        let mut next = source(2);
+        next.text = format!("{} is offline", next.text).into();
+        timeline.ingest(next).unwrap();
+        for text in ["印", "印表機", "目前離線"] {
+            assert!(!timeline.apply(&update(2, 1, text, false)).unwrap());
+        }
+        assert!(timeline.apply(&update(2, 2, "印表機離線", false)).unwrap());
+        assert_eq!(timeline.items()[0].translated.as_ref(), "印表機離線");
+        assert_eq!(timeline.items()[0].stability, Stability::Tentative);
+        assert!(
+            timeline
+                .apply(&update(2, 3, "印表機目前離線。", true))
+                .unwrap()
+        );
+    }
+    #[test]
+    fn corrected_source_replaces_uncommitted_tail_on_first_usable_output() {
+        for prefix in ["", "請"] {
+            for language_change in [false, true] {
+                let mut timeline = TranscriptTimeline::new(source(1).identity);
+                timeline.ingest(source(1)).unwrap();
+                timeline.apply(&update(1, 1, "請刪除檔案", true)).unwrap();
+                timeline.commit_prefix(1, prefix.len()).unwrap();
+                let mut correction = source(2);
+                if language_change {
+                    correction.language = Some(SpeechLanguage::German);
+                } else {
+                    correction.text = "Do not delete the files".into();
+                }
+                timeline.ingest(correction).unwrap();
+                assert_eq!(timeline.items()[0].translated.as_ref(), prefix);
+                assert!(!timeline.apply(&update(1, 2, "過期", true)).unwrap());
+                let mut revised = update(2, 1, "請勿刪除", false);
+                revised.stable_prefix_bytes = prefix.len();
+                assert!(timeline.apply(&revised).unwrap());
+                assert_eq!(timeline.items()[0].translated.as_ref(), "請勿刪除");
+                assert_eq!(timeline.items()[0].stability, Stability::Tentative);
+            }
+        }
     }
     #[test]
     fn phase11_replacement_validation_is_not_bypassed_while_preserving_previous_text() {

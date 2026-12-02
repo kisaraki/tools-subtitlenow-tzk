@@ -892,10 +892,7 @@ impl TranslationCoordinator {
         // A continuous stream must not postpone the first pending translation
         // forever; coalesce its latest text while preserving the initial due time.
         let pending_due = old.filter(|work| work.pending).map(|work| work.due);
-        let corrected = old.is_some_and(|work| {
-            event.language != work.source.language
-                || !event.text.starts_with(work.source.text.as_ref())
-        });
+        let corrected = old.is_some_and(|work| event.revises_meaning_of(&work.source));
         // A dispatched revision may already be visible. Correct it on the next
         // scheduling turn; bursts that have never been dispatched still coalesce.
         let correct_dispatched = corrected && old.is_some_and(|work| work.job_id.is_some());

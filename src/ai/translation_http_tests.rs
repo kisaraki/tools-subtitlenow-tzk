@@ -95,6 +95,7 @@ fn request_separates_instructions_and_session_data_without_remote_storage() {
         };
         assert!(!instructions.contains("source fixture"));
         assert!(instructions.contains("臺灣"));
+        assert!(instructions.contains("本段原文語言為英文"));
         let data: Value = serde_json::from_str(data).unwrap();
         assert_eq!(data["target_locale"], "zh-TW");
         assert_eq!(data["source_text"], source().text.as_ref());
@@ -120,6 +121,26 @@ fn partial_source_status_is_independent_of_translation_pass() {
         let data = request_data(provider, &build_body(provider, job.request()).unwrap());
         assert_eq!(data["source_status"], "partial");
         assert_eq!(data["pass"], "Draft");
+    }
+}
+#[test]
+fn live_review_uses_current_language_and_keeps_source_text_out_of_instructions() {
+    let mut request = prepared_request(TranslationQuality::High);
+    request.prepared_context = None;
+    request.pass = TranslationPass::Review;
+    let source = std::sync::Arc::make_mut(&mut request.source);
+    source.language = Some(SpeechLanguage::German);
+    source.text = "Gift".into();
+    for provider in [SpeechProvider::OpenAi, SpeechProvider::Gemini] {
+        let body = build_body(provider, &request).unwrap();
+        let instructions = match provider {
+            SpeechProvider::OpenAi => &body["instructions"],
+            SpeechProvider::Gemini => &body["systemInstruction"]["parts"][0]["text"],
+        };
+        let instructions = instructions.as_str().unwrap();
+        assert!(instructions.contains("本段原文語言為德文"));
+        assert!(!instructions.contains("Gift"));
+        assert_eq!(request_data(provider, &body)["source_language"], "de");
     }
 }
 fn prepared_request(quality: TranslationQuality) -> TranslationRequest {

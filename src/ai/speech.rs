@@ -412,6 +412,12 @@ pub struct TranscriptEvent {
     pub kind: TranscriptKind,
     pub text: Box<str>,
 }
+impl TranscriptEvent {
+    /// Compare revisions of the same utterance after checking its identity.
+    pub(crate) fn revises_meaning_of(&self, previous: &Self) -> bool {
+        self.language != previous.language || !self.text.starts_with(previous.text.as_ref())
+    }
+}
 
 /// One producer is owned by the session. try_push never waits on network or queue space.
 pub struct SpeechInput {

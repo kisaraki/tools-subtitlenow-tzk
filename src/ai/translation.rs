@@ -542,6 +542,13 @@ impl Work {
             && self.active.is_none()
     }
 }
+// A period alone also occurs in abbreviations and decimals. Both admission
+// and scheduling use the same boundary for tentative source text.
+fn has_sentence_ending(text: &str) -> bool {
+    let text = text.trim_end();
+    text.ends_with(['?', '!', '。', '？', '！']) && text.chars().any(char::is_alphanumeric)
+}
+
 pub struct TranslationCoordinator {
     diagnostics: Option<Arc<LiveDiagnostics>>,
     identity: StreamIdentity,
@@ -940,13 +947,11 @@ impl TranslationCoordinator {
             });
         }
         let source = Arc::new(event);
-        // Explicit sentence punctuation is a useful point to start translating
-        // a partial. A period alone also occurs in abbreviations and decimals.
-        let text = source.text.trim_end();
-        let sentence_pause =
-            text.ends_with(['?', '!', '。', '？', '！']) && text.chars().any(char::is_alphanumeric);
         let due = debounce_from
-            + if source.kind == TranscriptKind::Final || correct_dispatched || sentence_pause {
+            + if source.kind == TranscriptKind::Final
+                || correct_dispatched
+                || has_sentence_ending(&source.text)
+            {
                 Duration::ZERO
             } else {
                 self.policy.debounce
@@ -1012,7 +1017,7 @@ impl TranslationCoordinator {
     /// Only append-compatible revisions can wait behind a live partial request.
     /// Corrections, metadata changes and Final must use ordinary invalidation.
     pub(crate) fn can_coalesce_partial(&self, event: &TranscriptEvent) -> bool {
-        self.cancel.reason().is_none()
+        let compatible = self.cancel.reason().is_none()
             && event.identity == self.identity
             && event.kind == TranscriptKind::Partial
             && event.text.len() <= MAX_TRANSCRIPT_BYTES
@@ -1031,6 +1036,19 @@ impl TranslationCoordinator {
                     && work.source.duration_us == event.duration_us
                     && !work.source.text.is_empty()
                     && !event.revises_meaning_of(&work.source)
+            });
+        if !compatible || !has_sentence_ending(&event.text) {
+            return compatible;
+        }
+        // Before the first visible translation, a complete-sounding clause
+        // can supersede an unfinished fragment. Once that clause is running
+        // or a draft is readable, let it finish while later additions coalesce.
+        self.timeline
+            .items()
+            .iter()
+            .find(|item| item.source.utterance == event.utterance)
+            .is_some_and(|item| {
+                !item.translated.trim().is_empty() || has_sentence_ending(&item.source.text)
             })
     }
     /// Scheduling is nonblocking; caller must own/poll/drop every returned job.

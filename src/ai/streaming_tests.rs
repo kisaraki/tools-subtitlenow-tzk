@@ -1927,7 +1927,11 @@ async fn phase11_auto_continuous_audio_requests_real_finals_before_language_time
             cancel.clone(),
         );
         tokio::pin!(runner);
-        let mut feed = tokio::time::interval(Duration::from_millis(10));
+        let block_period = Duration::from_secs_f64(
+            BLOCK_FRAMES as f64 / f64::from(crate::audio::capture::SAMPLE_RATE),
+        );
+        let mut feed = tokio::time::interval(block_period);
+        feed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sequence = 0;
         let mut finals = 0;
         loop {
@@ -1943,7 +1947,11 @@ async fn phase11_auto_continuous_audio_requests_real_finals_before_language_time
                     }
                 },
                 _ = feed.tick() => {
-                    session.input.try_push(crate::audio::preprocess::NormalizedAudio {stamp:AudioStamp {session:identity().session,sequence,frame_position:Some(sequence * BLOCK_FRAMES as u64),qpc_100ns:None,received:Instant::now(),discontinuity:false},frames:BLOCK_FRAMES,samples:[0.1;BLOCK_FRAMES]}).unwrap();
+                    // The fixture server supplies the transcripts. Keep sending PCM during
+                    // both waits, but start the voiced span only after the first final so
+                    // the independent four-second PCM endpoint cannot close the second turn.
+                    let level = if finals == 0 { 0.0 } else { 0.1 };
+                    session.input.try_push(crate::audio::preprocess::NormalizedAudio {stamp:AudioStamp {session:identity().session,sequence,frame_position:Some(sequence * BLOCK_FRAMES as u64),qpc_100ns:None,received:Instant::now(),discontinuity:false},frames:BLOCK_FRAMES,samples:[level;BLOCK_FRAMES]}).unwrap();
                     sequence += 1;
                 }
             }

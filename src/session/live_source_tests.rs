@@ -637,7 +637,12 @@ async fn phase11_partial_stream_finishes_before_coalesced_source_is_admitted() {
         }
         let mut next = first.clone();
         next.revision = revision;
-        next.text = format!("base revision {revision}").into();
+        next.text = if revision == 2 {
+            "base revision"
+        } else {
+            "base revision complete?"
+        }
+        .into();
         live.ingest(next).unwrap();
     }
     live.flush_deferred().unwrap();
@@ -663,6 +668,53 @@ async fn phase11_partial_stream_finishes_before_coalesced_source_is_admitted() {
         .take_ready(Instant::now())
         .expect("a fully elapsed debounce must not restart at handoff");
     assert_eq!(next.request().source.revision, 3);
+}
+#[tokio::test]
+async fn live_first_sentence_end_preempts_only_the_untranslated_fragment() {
+    let provider = MockTranslator::new();
+    let mut live = flow(&provider);
+    let mut next = event(1);
+    next.kind = TranscriptKind::Partial;
+    next.text = "You can".into();
+    live.ingest(next.clone()).unwrap();
+    let fragment = live
+        .core
+        .take_ready(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+
+    next.revision += 1;
+    next.text = "You can restart".into();
+    assert!(!live.ingest(next.clone()).unwrap());
+    assert_eq!(live.deferred.len(), 1);
+    next.revision += 1;
+    next.text = "You can restart the router?".into();
+    assert!(live.ingest(next.clone()).unwrap());
+    assert!(live.deferred.is_empty());
+    assert_eq!(
+        fragment.run(&provider).await,
+        Err(TranslationError::Cancelled)
+    );
+    let question = live
+        .core
+        .take_ready(Instant::now())
+        .expect("sentence ending is due immediately");
+    assert_eq!(question.request().source.revision, next.revision);
+    next.revision += 1;
+    next.text = "You can restart the router? Really?".into();
+    assert!(
+        !live.ingest(next).unwrap(),
+        "a second sentence ending must not restart the active question"
+    );
+    question.run(&provider).await.unwrap();
+    live.core.drain_updates().unwrap();
+    assert_eq!(live.timeline().items()[0].stability, Stability::Tentative);
+    assert_eq!(live.timeline().items()[0].source.revision, 3);
+    assert_eq!(
+        live.timeline().items()[0].translated.as_ref(),
+        "即時測試譯文"
+    );
+    live.flush_deferred().unwrap();
+    assert_eq!(live.timeline().items()[0].source.revision, 4);
 }
 async fn candidate(
     flow: &mut LiveTranslation<'_>,

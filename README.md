@@ -1,8 +1,10 @@
 # Universal AI Subtitle for Windows
 
-**SubtitleNow 0.1.10 · 作者 kisaraki**
+**SubtitleNow 0.1.11 · 作者 kisaraki**
 
 [官方網站](https://kisaraki.github.io/tools-subtitlenow-tzk/) · [下載 setup.exe](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest/download/setup.exe) · [版本說明](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest)
+
+0.1.11 改善德語即時字幕。當辨識在句尾補上 nicht、nie、niemals 或 kein 的常見變化形，程式會撤回舊的暫定譯文並優先重譯。例如「Der Drucker funktioniert」補成「Der Drucker funktioniert nicht」時，字幕會及早改為「印表機無法運作」。
 
 0.1.10 改善首段字幕的等待。舊片段尚未顯示譯文時，若辨識補成帶問號、驚嘆號或「。」的句子，程式會取消舊要求，直接翻譯新句。例如「You can」補成「You can restart the router?」時，第一段字幕就能表達問句語意。
 

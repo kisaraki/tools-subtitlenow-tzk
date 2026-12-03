@@ -302,6 +302,43 @@ fn live_negation_revises_an_active_partial_without_waiting_for_its_completion() 
     assert!(!after.revises_meaning_of(&before));
 }
 #[test]
+fn live_german_negation_preempts_only_polarity_changes() {
+    for (old, new, corrected) in [
+        (
+            "Der Drucker funktioniert",
+            "Der Drucker funktioniert nicht",
+            true,
+        ),
+        ("Wir haben", "Wir haben KEINEN Zugang", true),
+        ("Das passiert", "Das passiert niemals wieder", true),
+        ("Das passiert ni", "Das passiert nie", true),
+        ("Er ist nie", "Er ist niedlich", true),
+        ("Wir haben kein", "Wir haben keine Zeit", false),
+        ("Das ist", "Das ist nichtig", false),
+        ("Das ist nicht", "Das ist nicht fertig", false),
+    ] {
+        let mut core = coordinator(TranslationQuality::Standard);
+        let mut first = source(1, 1, TranscriptKind::Partial, old);
+        first.language = Some(SpeechLanguage::German);
+        let mut next = first.clone();
+        next.revision += 1;
+        next.text = new.into();
+        core.ingest(first).unwrap();
+        let mut job = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        job.output.emit("舊譯文").unwrap();
+        core.drain_updates().unwrap();
+        assert_eq!(core.can_coalesce_partial(&next), !corrected, "{new}");
+        if corrected {
+            core.ingest(next).unwrap();
+            assert!(core.timeline().items()[0].translated.is_empty());
+            assert!(core.take_ready(Instant::now()).is_some());
+        }
+    }
+}
+
+#[test]
 fn live_numeric_extension_replaces_the_active_request_and_keeps_the_committed_prefix() {
     let mut core = coordinator(TranslationQuality::Standard);
     core.ingest(source(1, 1, TranscriptKind::Partial, "Restart in"))

@@ -427,17 +427,18 @@ impl TranscriptEvent {
         if extends_number(&previous.text, appended) {
             return true;
         }
-        if self.language != Some(SpeechLanguage::English) {
-            return false;
-        }
+        let negation: fn(&str) -> bool = match self.language {
+            Some(SpeechLanguage::English) => english_negation,
+            Some(SpeechLanguage::German) => german_negation,
+            _ => return false,
+        };
         // Only the old trailing word and the appended characters can introduce
         // or withdraw a negation, e.g. "can" -> "can't", or "not" -> "notice".
         let separator = |c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’');
         let tail = previous.text.rsplit(separator).next().unwrap_or_default();
         let changed = &self.text[previous.text.len() - tail.len()..];
         let mut words = changed.split(separator);
-        english_negation(tail) != english_negation(words.next().unwrap_or_default())
-            || words.any(english_negation)
+        negation(tail) != negation(words.next().unwrap_or_default()) || words.any(negation)
     }
 }
 /// A digit joined to the old trailing number changes what has already been
@@ -464,6 +465,15 @@ fn english_negation(word: &str) -> bool {
         || word.rsplit_once(['\'', '’']).is_some_and(|(stem, ending)| {
             stem.ends_with(['n', 'N']) && ending.eq_ignore_ascii_case("t")
         })
+}
+
+fn german_negation(word: &str) -> bool {
+    let word = word.trim_matches(['\'', '’']);
+    [
+        "nicht", "nie", "niemals", "kein", "keine", "keinen", "keinem", "keiner", "keines",
+    ]
+    .iter()
+    .any(|marker| word.eq_ignore_ascii_case(marker))
 }
 
 /// One producer is owned by the session. try_push never waits on network or queue space.

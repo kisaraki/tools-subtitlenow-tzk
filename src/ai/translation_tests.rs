@@ -339,6 +339,39 @@ fn live_german_negation_preempts_only_polarity_changes() {
 }
 
 #[test]
+fn live_japanese_polite_questions_correct_the_active_translation() {
+    for (old, new, correction) in [
+        ("再起動できます", "再起動できますか", true),
+        ("元気です", "元気ですか？", true),
+        ("来ません", "来ませんか", true),
+        ("完了しました", "完了しましたか。", true),
+        ("便利ですか", "便利ですから", true),
+        ("便利です", "便利ですから", false),
+        ("静", "静か", false),
+        ("便利ですか", "便利ですか？", false),
+    ] {
+        let mut first = source(1, 1, TranscriptKind::Partial, old);
+        first.language = Some(SpeechLanguage::Japanese);
+        let mut next = first.clone();
+        next.revision += 1;
+        next.text = new.into();
+        let mut core = coordinator(TranslationQuality::Standard);
+        core.ingest(first).unwrap();
+        let mut job = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        job.output.emit("舊譯文").unwrap();
+        core.drain_updates().unwrap();
+        assert_eq!(core.can_coalesce_partial(&next), !correction, "{new}");
+        if correction {
+            core.ingest(next).unwrap();
+            assert!(core.timeline().items()[0].translated.is_empty());
+            assert!(core.take_ready(Instant::now()).is_some());
+        }
+    }
+}
+
+#[test]
 fn live_numeric_extension_replaces_the_active_request_and_keeps_the_committed_prefix() {
     let mut core = coordinator(TranslationQuality::Standard);
     core.ingest(source(1, 1, TranscriptKind::Partial, "Restart in"))

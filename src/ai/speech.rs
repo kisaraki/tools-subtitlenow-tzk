@@ -428,6 +428,9 @@ impl TranscriptEvent {
             return true;
         }
         let negation: fn(&str) -> bool = match self.language {
+            Some(SpeechLanguage::Japanese) => {
+                return changes_polite_question(&previous.text, appended);
+            }
             Some(SpeechLanguage::English) => english_negation,
             Some(SpeechLanguage::German) => german_negation,
             _ => return false,
@@ -440,6 +443,32 @@ impl TranscriptEvent {
         let mut words = changed.split(separator);
         negation(tail) != negation(words.next().unwrap_or_default()) || words.any(negation)
     }
+}
+
+/// STT can append the question particle before it supplies punctuation. A
+/// subsequent ら instead completes the connective から ("because").
+fn changes_polite_question(previous: &str, appended: &str) -> bool {
+    let previous = previous.trim_end();
+    let appended = appended.trim_start();
+    let predicate = if let Some(rest) = appended.strip_prefix('か') {
+        if !rest.is_empty()
+            && !rest.starts_with(['？', '?', '。', '！', '!', '」', '』'])
+            && !rest.starts_with(char::is_whitespace)
+        {
+            return false;
+        }
+        previous
+    } else if appended.starts_with('ら') {
+        let Some(predicate) = previous.strip_suffix('か') else {
+            return false;
+        };
+        predicate
+    } else {
+        return false;
+    };
+    ["ます", "です", "ました", "でした", "ません", "でしょう"]
+        .iter()
+        .any(|ending| predicate.ends_with(ending))
 }
 /// A digit joined to the old trailing number changes what has already been
 /// translated. Inspect only the join, without guessing a locale or numeric value.

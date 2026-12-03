@@ -16,6 +16,9 @@ $testRoot = Join-Path $projectRoot ('artifacts\installer-' + [Guid]::NewGuid().T
 $installDir = Join-Path $testRoot 'installed'
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $source = Get-Content -LiteralPath (Join-Path $projectRoot 'installer\subtitlenow.iss') -Raw
+# Both fixtures install into their own directory. The user's running copy
+# must not block a fixture upgrade through the production instance mutex.
+$source = $source.Replace('Local\SubtitleNow.Running', "Local\$testId.Running")
 $source = $source.Replace('MessagesFile: "ChineseTraditional.isl"', 'MessagesFile: "' + $projectRoot + '\installer\ChineseTraditional.isl"')
 $marker = Join-Path $testRoot 'obsolete.txt'
 [IO.File]::WriteAllText($marker, 'Old-version-only validation fixture')

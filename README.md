@@ -1,8 +1,10 @@
 # Universal AI Subtitle for Windows
 
-**SubtitleNow 0.1.12 · 作者 kisaraki**
+**SubtitleNow 0.1.13 · 作者 kisaraki**
 
 [官方網站](https://kisaraki.github.io/tools-subtitlenow-tzk/) · [下載 setup.exe](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest/download/setup.exe) · [版本說明](https://github.com/kisaraki/tools-subtitlenow-tzk/releases/latest)
+
+0.1.13 改善五種來源語言的即時問句修訂。辨識先送出陳述句、之後才補上句尾問號時，程式會立即撤回未確認的陳述譯文，重新翻譯完整問句。已確認的前綴仍會保留。
 
 0.1.12 改善日語即時字幕的問句修訂。例如「再起動できます」補上「か」時，程式會立即重譯為「可以重新啟動嗎？」，不必等辨識服務補上問號。若「ですか」後續補成「ですから」，也會撤回暫定問意。
 

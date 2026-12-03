@@ -427,6 +427,21 @@ impl TranscriptEvent {
         if extends_number(&previous.text, appended) {
             return true;
         }
+        if let Some(after_mark) = appended.trim_start().strip_prefix(['?', '？']) {
+            let statement = previous.text.trim_end();
+            if statement.ends_with(char::is_alphanumeric)
+                && after_mark.chars().all(|c| {
+                    c.is_whitespace()
+                        || matches!(c, '?' | '？' | '"' | '”' | '’' | '»' | '」' | '』')
+                })
+            {
+                // A Japanese polite question was already revised when か arrived.
+                return !(self.language == Some(SpeechLanguage::Japanese)
+                    && statement
+                        .strip_suffix('か')
+                        .is_some_and(has_polite_predicate));
+            }
+        }
         let negation: fn(&str) -> bool = match self.language {
             Some(SpeechLanguage::Japanese) => {
                 return changes_polite_question(&previous.text, appended);
@@ -466,9 +481,13 @@ fn changes_polite_question(previous: &str, appended: &str) -> bool {
     } else {
         return false;
     };
+    has_polite_predicate(predicate)
+}
+
+fn has_polite_predicate(text: &str) -> bool {
     ["ます", "です", "ました", "でした", "ません", "でしょう"]
         .iter()
-        .any(|ending| predicate.ends_with(ending))
+        .any(|ending| text.ends_with(ending))
 }
 /// A digit joined to the old trailing number changes what has already been
 /// translated. Inspect only the join, without guessing a locale or numeric value.

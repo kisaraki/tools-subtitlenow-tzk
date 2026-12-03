@@ -372,6 +372,49 @@ fn live_japanese_polite_questions_correct_the_active_translation() {
 }
 
 #[test]
+fn appended_question_mark_withdraws_a_visible_statement() {
+    for (language, previous, next, corrected) in [
+        (SpeechLanguage::English, "It works", "It works?", true),
+        (SpeechLanguage::French, "Ça marche", "Ça marche ? »", true),
+        (SpeechLanguage::German, "Es geht", "Es geht?”", true),
+        (SpeechLanguage::Korean, "가능해요", "가능해요？", true),
+        (SpeechLanguage::Japanese, "行く", "行く？", true),
+        (
+            SpeechLanguage::Japanese,
+            "行きますか",
+            "行きますか？",
+            false,
+        ),
+        (SpeechLanguage::English, "It works?", "It works??", false),
+        (
+            SpeechLanguage::English,
+            "See example.org",
+            "See example.org?q=yes",
+            false,
+        ),
+    ] {
+        let mut core = coordinator(TranslationQuality::Standard);
+        let mut event = source(1, 1, TranscriptKind::Partial, previous);
+        event.language = Some(language);
+        core.ingest(event.clone()).unwrap();
+        let mut job = core
+            .take_ready(Instant::now() + core.policy.debounce)
+            .unwrap();
+        job.output.emit("原本的陳述句").unwrap();
+        core.drain_updates().unwrap();
+        event.revision += 1;
+        event.text = next.into();
+        assert_eq!(core.can_coalesce_partial(&event), !corrected, "{next}");
+        if corrected {
+            core.ingest(event).unwrap();
+            assert!(core.timeline().items()[0].translated.is_empty());
+            assert_eq!(job.output.emit("舊譯文"), Err(TranslationError::Cancelled));
+            assert!(core.take_ready(Instant::now()).is_some());
+        }
+    }
+}
+
+#[test]
 fn live_numeric_extension_replaces_the_active_request_and_keeps_the_committed_prefix() {
     let mut core = coordinator(TranslationQuality::Standard);
     core.ingest(source(1, 1, TranscriptKind::Partial, "Restart in"))

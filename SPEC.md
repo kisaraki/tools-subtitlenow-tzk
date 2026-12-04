@@ -415,6 +415,8 @@ pub struct SessionId(pub u64);
 
 gpt-live-transcribe 接近既有四秒活動區段上限時，優先使用已觀察到的短停頓收尾：累計達 3.6 秒且連續低能量達 100 ms，可在當前包之後 commit；一般較早的停頓仍採 400 ms，無合適停頓仍於四秒硬上限切段，不延長等待或改動真正定稿對應。此為獨立前處理 policy，Gemini 維持原策略；不把能量停頓冒稱詞界或保證辨識完整度。見 [ADR 0109](docs/adr/0109-prefer-observed-pause-before-openai-turn-limit.md)。
 
+自 0.1.14 起，OpenAI 既有數位靜音計時亦適用於極低量化殘值：處理後輸入的 RMS 嚴格小於 PCM16 半個量化階，且實際要送出的非空 PCM16 封包全為零。只要仍有非零量化取樣，此條件便不成立。原有全零輸入計時、800 ms 成句門檻、三種品質的停頓時間和其他斷句條件繼續適用。
+
 自 0.1.6 起，OpenAI 對已開始的語句使用較低的延續門檻（RMS 0.0015），保留輕聲尾音；起句門檻維持 RMS 0.003。當同段累計至少 800 ms 的音訊達起句門檻時，Fast／Standard 可在後續連續全零取樣達 160／240 ms 後提交。High、短句或有背景底噪的普通停頓沿用 400 ms。接近上限的 100 ms 判斷與四秒硬上限另行適用。服務仍依實際傳送的音訊回覆辨識和定稿事件。
 
 OpenAI 活動起點前，保留同 Live Session 尚未傳送的 inactive PCM 尾端，最多八十毫秒與十二包；以原始 received 計齡，超過既有音訊年齡扣除傳送預算即淘汰。啟動時合併單一 append，已送內容不重播；來源上下文採最舊實際包，未知 start 保持未知，實際 duration 包含前綴 frames。服務回覆處理後讓出排程供 inline owner 消費，事件佇列仍有界且真正超量明確失敗。診斷區分輸入包、送出音訊訊息及合併前綴包；不推測遺失字詞。見 [ADR 0108](docs/adr/0108-openai-bounded-prefix-and-consumer-fairness.md)。

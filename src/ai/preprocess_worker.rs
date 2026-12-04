@@ -35,8 +35,10 @@ const PREFERRED_PAUSE_FRAMES: u64 = MIN_TURN_FRAMES;
 // Once speech has started, hold on to endings up to 6 dB softer than onset.
 const OPENAI_HOLD_RMS: f64 = QUIET_RMS / 2.0;
 // Short responses keep the full pause window. Only an established turn may
-// finish early on consecutive all-zero input; low-level ambience doesn't qualify.
+// finish early on consecutive digital silence; low-level ambience doesn't qualify.
 const ESTABLISHED_SPEECH_FRAMES: u64 = SAMPLE_RATE as u64 * 800 / 1000;
+// The resampler rounds normalized samples to signed 16-bit PCM.
+const HALF_PCM16_STEP: f64 = 0.5 / 32768.0;
 const FAST_DIGITAL_PAUSE_FRAMES: u64 = SAMPLE_RATE as u64 * 160 / 1000;
 const STANDARD_DIGITAL_PAUSE_FRAMES: u64 = SAMPLE_RATE as u64 * 240 / 1000;
 const WORKER_POLL: Duration = Duration::from_millis(10);
@@ -73,7 +75,7 @@ impl Endpointing {
             digital_silence: 0,
         }
     }
-    fn process(&mut self, input: &NormalizedAudio) -> (bool, bool, bool) {
+    fn process(&mut self, input: &NormalizedAudio, pcm: &[i16]) -> (bool, bool, bool) {
         let rms = (input.samples[..input.frames]
             .iter()
             .map(|sample| f64::from(*sample).powi(2))
@@ -98,7 +100,7 @@ impl Endpointing {
             if rms >= QUIET_RMS {
                 self.voiced += frames;
             }
-            self.digital_silence = if rms == 0.0 {
+            self.digital_silence = if digital_silence(rms, pcm) {
                 self.digital_silence + frames
             } else {
                 0
@@ -128,6 +130,11 @@ impl Endpointing {
         (active, begin, end)
     }
 }
+
+fn digital_silence(rms: f64, pcm: &[i16]) -> bool {
+    rms == 0.0 || (rms < HALF_PCM16_STEP && !pcm.is_empty() && pcm.iter().all(|&v| v == 0))
+}
+
 pub struct PreprocessWorker {
     input: Option<mpsc::SyncSender<NormalizedAudio>>,
     pub output: async_mpsc::Receiver<Result<PreparedBlock, SpeechError>>,
@@ -182,7 +189,8 @@ impl PreprocessWorker {
                                     )
                                 })
                                 .map(|audio| {
-                                    let (active, begin, end) = vad.process(&input);
+                                    let (active, begin, end) =
+                                        vad.process(&input, &audio.samples[..audio.frames]);
                                     PreparedBlock {
                                         audio,
                                         active,
@@ -264,6 +272,19 @@ mod tests {
             samples: [level; BLOCK_FRAMES],
         }
     }
+    impl Endpointing {
+        fn constant_block(&mut self, level: f32) -> (bool, bool, bool) {
+            self.process(&block(level), &[(level * 32768.0).round() as i16])
+        }
+    }
+
+    #[test]
+    fn sub_quantization_pause_requires_nonempty_zero_pcm_below_half_a_step() {
+        assert!(digital_silence(HALF_PCM16_STEP / 2.0, &[0, 0]));
+        assert!(!digital_silence(HALF_PCM16_STEP, &[0, 0]));
+        assert!(!digital_silence(HALF_PCM16_STEP / 2.0, &[0, -1]));
+        assert!(!digital_silence(HALF_PCM16_STEP / 2.0, &[]));
+    }
     #[test]
     fn established_openai_turns_use_only_contiguous_digital_silence_for_early_commit() {
         for (quality, pause_blocks) in [
@@ -273,23 +294,23 @@ mod tests {
         ] {
             let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(quality));
             for _ in 0..40 {
-                assert!(!vad.process(&block(0.1)).2);
+                assert!(!vad.constant_block(0.1).2);
             }
             for _ in 0..5 {
-                assert!(!vad.process(&block(0.0)).2);
+                assert!(!vad.constant_block(0.0).2);
             }
             // A soft continuation resets both pause counters, including the old
             // 400 ms energy timer. It must remain in this utterance unmodified.
             for _ in 0..24 {
-                assert!(!vad.process(&block(0.002)).2);
+                assert!(!vad.constant_block(0.002).2);
             }
             for i in 1..=pause_blocks {
-                assert_eq!(vad.process(&block(0.0)), (true, false, i == pause_blocks));
+                assert_eq!(vad.constant_block(0.0), (true, false, i == pause_blocks));
             }
-            assert_eq!(vad.process(&block(0.002)), (false, false, false));
-            assert_eq!(vad.process(&block(0.1)), (true, true, false));
+            assert_eq!(vad.constant_block(0.002), (false, false, false));
+            assert_eq!(vad.constant_block(0.1), (true, true, false));
             for i in 1..=20 {
-                assert_eq!(vad.process(&block(0.0)).2, i == 20);
+                assert_eq!(vad.constant_block(0.0).2, i == 20);
             }
         }
     }
@@ -298,11 +319,75 @@ mod tests {
     fn faint_nonzero_noise_does_not_count_as_a_digital_pause() {
         let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(TranslationQuality::Fast));
         for _ in 0..40 {
-            assert!(!vad.process(&block(0.1)).2);
+            assert!(!vad.constant_block(0.1).2);
         }
         for i in 1..=20 {
             let level = if i % 4 == 0 { 0.0001 } else { 0.0 };
-            assert_eq!(vad.process(&block(level)).2, i == 20);
+            assert_eq!(vad.constant_block(level).2, i == 20);
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_quantization_pause_is_bounded_by_the_actual_provider_pcm() {
+        let identity = StreamIdentity {
+            session: SessionId(1),
+            generation: 1,
+        };
+        let (session, _task) = super::super::speech::SpeechSession::new(
+            identity,
+            crate::domain::SourceLanguage::English,
+            super::super::speech::SpeechCapabilities {
+                streaming: true,
+                partials: true,
+                cancellation: true,
+                supported_languages: [true; 5],
+                constrained_auto_detection: true,
+            },
+        )
+        .unwrap();
+        for (quality, expected_blocks) in [
+            (TranslationQuality::Fast, 8),
+            (TranslationQuality::Standard, 12),
+            (TranslationQuality::High, 20),
+        ] {
+            let mut worker = PreprocessWorker::start(
+                identity,
+                24000,
+                session.cancellation(),
+                InputLevelPolicy::BoundedGain,
+                EndpointPolicy::OpenAiLive(quality),
+            )
+            .unwrap();
+            let mut end = None;
+            let mut first_zero = None;
+            for sequence in 0..60 {
+                let mut input = block(if sequence < 40 { 0.1 } else { 0.000001 });
+                input.stamp.sequence = sequence;
+                input.stamp.frame_position = Some(sequence * BLOCK_FRAMES as u64);
+                worker.push(input).unwrap();
+                let output = tokio::time::timeout(Duration::from_secs(2), worker.output.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if sequence >= 40
+                    && output.audio.samples[..output.audio.frames]
+                        .iter()
+                        .all(|&v| v == 0)
+                {
+                    first_zero.get_or_insert(sequence);
+                }
+                if output.end {
+                    end = Some(sequence);
+                    break;
+                }
+            }
+            let expected_end = if quality == TranslationQuality::High {
+                59
+            } else {
+                first_zero.unwrap() + expected_blocks - 1
+            };
+            assert_eq!(end, Some(expected_end), "{quality:?}");
         }
     }
 
@@ -310,26 +395,26 @@ mod tests {
     fn phase11_pause_boundary_uses_existing_quiet_gap_before_cap() {
         let mut vad = Endpointing::new(EndpointPolicy::OpenAiLive(TranslationQuality::High));
         for index in 0..180 {
-            assert_eq!(vad.process(&block(0.1)), (true, index == 0, false));
+            assert_eq!(vad.constant_block(0.1), (true, index == 0, false));
         }
         for index in 0..5 {
-            assert_eq!(vad.process(&block(0.0)), (true, false, index == 4));
+            assert_eq!(vad.constant_block(0.0), (true, false, index == 4));
         }
-        assert_eq!(vad.process(&block(0.1)), (true, true, false));
+        assert_eq!(vad.constant_block(0.1), (true, true, false));
     }
 
     #[test]
     fn silence_is_not_a_turn_and_energy_has_bounded_endpoints() {
         let mut vad = Endpointing::new(EndpointPolicy::FixedLimit);
-        assert_eq!(vad.process(&block(0.0)), (false, false, false));
-        assert_eq!(vad.process(&block(0.1)), (true, true, false));
+        assert_eq!(vad.constant_block(0.0), (false, false, false));
+        assert_eq!(vad.constant_block(0.1), (true, true, false));
         for _ in 0..19 {
-            assert_eq!(vad.process(&block(0.0)), (true, false, false));
+            assert_eq!(vad.constant_block(0.0), (true, false, false));
         }
-        assert_eq!(vad.process(&block(0.0)), (true, false, true));
-        assert_eq!(vad.process(&block(0.0)), (false, false, false));
+        assert_eq!(vad.constant_block(0.0), (true, false, true));
+        assert_eq!(vad.constant_block(0.0), (false, false, false));
         for index in 0..200 {
-            let (_, begin, end) = vad.process(&block(0.1));
+            let (_, begin, end) = vad.constant_block(0.1);
             assert_eq!(begin, index == 0);
             assert_eq!(end, index == 199);
         }
@@ -343,13 +428,13 @@ mod tests {
         ] {
             let mut vad = Endpointing::new(policy);
             for _ in 0..250 {
-                assert_eq!(vad.process(&block(0.0)), (false, false, false));
+                assert_eq!(vad.constant_block(0.0), (false, false, false));
             }
             for index in 0..100 {
-                assert_eq!(vad.process(&block(0.1)), (true, index == 0, false));
+                assert_eq!(vad.constant_block(0.1), (true, index == 0, false));
             }
             for index in 0..20 {
-                assert_eq!(vad.process(&block(0.0)), (true, false, index == 19));
+                assert_eq!(vad.constant_block(0.0), (true, false, index == 19));
             }
             // Short energy dips near the cap must not qualify as the preferred gap.
             for index in 0..200 {
@@ -358,11 +443,11 @@ mod tests {
                 } else {
                     0.1
                 };
-                assert_eq!(vad.process(&block(level)), (true, index == 0, index == 199));
+                assert_eq!(vad.constant_block(level), (true, index == 0, index == 199));
             }
             // A hard endpoint resets its counters even if the next block is voiced.
             for index in 0..200 {
-                assert_eq!(vad.process(&block(0.1)), (true, index == 0, index == 199));
+                assert_eq!(vad.constant_block(0.1), (true, index == 0, index == 199));
             }
         }
     }
